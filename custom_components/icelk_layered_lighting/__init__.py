@@ -604,9 +604,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return -1
 
     async def update_lights(indices: list[int]):
-        await asyncio.gather(
-            *[entry.async_create_task(hass, update_light(idx)) for idx in indices]
+        results = await asyncio.gather(
+            *[entry.async_create_task(hass, update_light(idx)) for idx in indices],
+            return_exceptions=True,
         )
+        for idx, res in zip(indices, results):
+            if isinstance(res, Exception):
+                _LOGGER.error(
+                    "Error updating light %s",
+                    lights[idx]["entity"],
+                    exc_info=res,
+                )
 
     async def update_light(idx: int):
         light = lights[idx]
@@ -617,14 +625,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # override
         override = overrides[idx]
 
-        # above override logic, since we always want to show correct layer
-        light_set_sensor(
-            idx,
-            f"<overridden until {'forever' if manual_override_timeout == 0 else override + timedelta(seconds=manual_override_timeout * 60)}>"
-            if override is not None
-            else ("<none => off>" if layer == -1 else layers[layer]["name"]),
-        )
-
         if override is not None:
             if manual_override_timeout != 0 and (
                 (datetime.now() - override).total_seconds()
@@ -632,7 +632,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             ):
                 set_override(idx, None)
             else:
+                light_set_sensor(
+                    idx,
+                    f"<overridden until {'forever' if manual_override_timeout == 0 else override + timedelta(seconds=manual_override_timeout * 60)}>",
+                )
                 return
+
+        # above layer logic, since we always want to show correct layer
+        light_set_sensor(
+            idx,
+            "<none => off>" if layer == -1 else layers[layer]["name"],
+        )
 
         if layer == -1:
             await set_entity_state(
@@ -668,150 +678,155 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             return
         should_re_resolve = False
         resolving_layers = True
+        try:
+            for idx, light in enumerate(lights):
+                lights_loaded[idx] = (
+                    s := hass.states.get(light["entity"])
+                ) is not None and s.state != "unavailable"
 
-        for idx, light in enumerate(lights):
-            lights_loaded[idx] = (
-                s := hass.states.get(light["entity"])
-            ) is not None and s.state != "unavailable"
-
-        ll = set(
-            [light["entity"] for idx, light in enumerate(lights) if lights_loaded[idx]]
-        )
-
-        device_callbacks.clear()
-
-        scenes: list[str] = []
-
-        for i in range(len(overrides)):
-            overrides[i] = datetime.now()
-        for layer in layers:
-            callbacks = {}
-            local_lights = layer.get("lights")
-            entities = (
-                local_lights if local_lights else [light["entity"] for light in lights]
+            ll = set(
+                [light["entity"] for idx, light in enumerate(lights) if lights_loaded[idx]]
             )
-            entities = list(set(entities).intersection(ll))
-            if layer.get("action") is None:
-                for entity in entities:
-                    callbacks[entity] = lambda: ()
-                device_callbacks.append(callbacks)
-                continue
 
-            if len(layer["action"]) != 1:
-                for entity in entities:
-                    callbacks[entity] = lambda: ()
-                _LOGGER.error(
-                    "invalid action in layer %s. Only one action is allowed.",
-                    layer["name"],
+            device_callbacks.clear()
+
+            scenes: list[str] = []
+
+            for i in range(len(overrides)):
+                overrides[i] = datetime.now()
+            for layer in layers:
+                callbacks = {}
+                local_lights = layer.get("lights")
+                entities = (
+                    local_lights if local_lights else [light["entity"] for light in lights]
                 )
-                device_callbacks.append(callbacks)
-                continue
+                entities = list(set(entities).intersection(ll))
+                if layer.get("action") is None:
+                    for entity in entities:
+                        callbacks[entity] = lambda: ()
+                    device_callbacks.append(callbacks)
+                    continue
 
-            action_type = layer["action"][0]["action"]
-            # is this really correct?
-            if action_type == "scene.turn_on" and layer["action"][0].get("target") is not None:
-                # only touch the entities relevant to the scene in this layer
-                if not local_lights:
-                    entities = set()
-                    scene_entities = layer["action"][0]["target"]["entity_id"]
-                    if isinstance(scene_entities, list):
+                if len(layer["action"]) != 1:
+                    for entity in entities:
+                        callbacks[entity] = lambda: ()
+                    _LOGGER.error(
+                        "invalid action in layer %s. Only one action is allowed.",
+                        layer["name"],
+                    )
+                    device_callbacks.append(callbacks)
+                    continue
+
+                action_type = layer["action"][0]["action"]
+                # is this really correct?
+                if action_type == "scene.turn_on" and layer["action"][0].get("target") is not None:
+                    # only touch the entities relevant to the scene in this layer
+                    if not local_lights:
+                        entities = set()
+                        scene_entities = layer["action"][0]["target"]["entity_id"]
+                        if not isinstance(scene_entities, list):
+                            scene_entities = [scene_entities]
                         for scene in scene_entities:
                             scenes.append(scene)
                             s = hass.states.get(scene)
-                            light_entities = s.attributes["entity_id"]
-                            entities = entities.union(light_entities)
-                    else:
-                        scenes.append(scene_entities)
-                        s = hass.states.get(scene_entities)
-                        light_entities = s.attributes["entity_id"]
-                        entities = entities.union(light_entities)
-                    entities = list(entities)
+                            if s is None:
+                                _LOGGER.warning("scene %s not found!", scene)
+                                continue
+                            entities = entities.union(s.attributes.get("entity_id") or [])
+                        entities = list(entities)
 
-                entities = list(set(entities).intersection(ll))
+                    entities = list(set(entities).intersection(ll))
 
-                if len(entities) == 0:
-                    continue
+                    if len(entities) == 0:
+                        continue
 
-                try:
-                    await action(layer["action"][0])
-                    await sleep(4 + len(entities) * 0.1)
-                except: # noqa: E722
-                    # we don't have any data here so we won't set any.
-                    # better than the default to either
-                    # a) just continue => this layer gets the previous layer's data
-                    # b) all lights are just off
-                    continue
+                    try:
+                        await action(layer["action"][0])
+                        await sleep(4 + len(entities) * 0.1)
+                    except Exception:  # noqa: BLE001
+                        # we don't have any data here so we won't set any.
+                        # better than the default to either
+                        # a) just continue => this layer gets the previous layer's data
+                        # b) all lights are just off
+                        continue
 
-                for entity in entities:
-                    state = hass.states.get(entity)
-                    if state is not None:
-                        s = state.state
-                        attrs = extract_attributes(state.attributes)
+                    for entity in entities:
+                        state = hass.states.get(entity)
+                        if state is not None:
+                            s = state.state
+                            attrs = extract_attributes(state.attributes)
 
-                        async def cb1(
-                            check_override=True,
-                            entity=entity,
-                            s=s,
-                            attrs=attrs,
-                        ):
-                            await set_entity_state(
+                            async def cb1(
+                                check_override=True,
+                                entity=entity,
+                                s=s,
+                                attrs=attrs,
+                            ):
+                                await set_entity_state(
+                                    entity,
+                                    s,
+                                    attrs,
+                                    check_override=check_override,
+                                )
+
+                            callbacks[entity] = cb1
+                        else:
+                            _LOGGER.warning("light with id %s not found!", entity)
+                elif action_type == f"{DOMAIN}.sun_power":
+                    for entity in entities:
+
+                        async def cb2(check_override=True, entity=entity, layer=layer):
+                            await do_custom_lighting(
                                 entity,
-                                s,
-                                attrs,
+                                layer["action"][0]["data"],
                                 check_override=check_override,
                             )
 
-                        callbacks[entity] = cb1
-                    else:
-                        _LOGGER.warning("light with id %s not found!", entity)
-            elif action_type == f"{DOMAIN}.sun_power":
-                for entity in entities:
+                        callbacks[entity] = cb2
+                elif len(entities) <= 1:
+                    for entity in entities:
 
-                    async def cb2(check_override=True, entity=entity, layer=layer):
-                        await do_custom_lighting(
-                            entity,
-                            layer["action"][0]["data"],
-                            check_override=check_override,
-                        )
+                        async def cb3(check_override=True, layer=layer, entity=entity):
+                            if (
+                                check_override
+                                and manual_detect_enabled
+                                and ((idx := lights_id_to_idx.get(entity)) is not None)
+                            ):
+                                if await check_last_state(entity, idx):
+                                    return
+                            await action(layer["action"][0])
+                            if (
+                                check_override
+                                and manual_detect_enabled
+                                and ((idx := lights_id_to_idx.get(entity)) is not None)
+                            ):
+                                await update_last_state(entity, idx)
 
-                    callbacks[entity] = cb2
-            elif len(entities) <= 1:
-                for entity in entities:
+                        callbacks[entity] = cb3
+                else:
+                    for entity in entities:
+                        callbacks[entity] = lambda: ()
+                    _LOGGER.error(
+                        "invalid action in layer %s. Please use either `scene.turn_on`, one from this component, or restrict to 1 light",
+                        layer["name"],
+                    )
 
-                    async def cb3(check_override=True, layer=layer, entity=entity):
-                        if (
-                            check_override
-                            and manual_detect_enabled
-                            and ((idx := lights_id_to_idx.get(entity)) is not None)
-                        ):
-                            if await check_last_state(entity, idx):
-                                return
-                        await action(layer["action"][0])
-                        if (
-                            check_override
-                            and manual_detect_enabled
-                            and ((idx := lights_id_to_idx.get(entity)) is not None)
-                        ):
-                            await update_last_state(entity, idx)
+                device_callbacks.append(callbacks)
 
-                    callbacks[entity] = cb3
-            else:
-                for entity in entities:
-                    callbacks[entity] = lambda: ()
-                _LOGGER.error(
-                    "invalid action in layer %s. Please use either `scene.turn_on`, one from this component, or restrict to 1 light",
-                    layer["name"],
-                )
+            await sleep(1)
+            for i in range(len(overrides)):
+                overrides[i] = None
+                last_states[i] = None
 
-            device_callbacks.append(callbacks)
+        except Exception:
+            _LOGGER.exception("Error resolving layers")
+        finally:
+            resolving_layers = False
 
-        await sleep(1)
-        for i in range(len(overrides)):
-            overrides[i] = None
-            last_states[i] = None
-
-        resolving_layers = False
-        await update_layers()
+        try:
+            await update_layers()
+        except Exception:
+            _LOGGER.exception("Error updating lights after resolving layers")
 
         if should_re_resolve:
             _LOGGER.info(
@@ -897,8 +912,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async def runtime():
         while True:
             await sleep(action_interval)
-            if not resolving_layers:
+            if resolving_layers:
+                continue
+            try:
                 await update_layers()
+            except Exception:
+                _LOGGER.exception("Error updating lights in runtime loop")
 
     entry.async_create_background_task(hass, runtime(), "update lights")
 
