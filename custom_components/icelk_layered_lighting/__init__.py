@@ -767,6 +767,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             )
 
                         if len(entities) == 0:
+                            device_callbacks.append(callbacks)
                             continue
 
                         for scene, _ in scene_states_list:
@@ -807,6 +808,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     entities = list(set(entities).intersection(ll))
 
                     if len(entities) == 0:
+                        device_callbacks.append(callbacks)
                         continue
 
                     try:
@@ -817,6 +819,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         # better than the default to either
                         # a) just continue => this layer gets the previous layer's data
                         # b) all lights are just off
+                        device_callbacks.append(callbacks)
                         continue
 
                     for entity in entities:
