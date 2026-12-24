@@ -64,8 +64,6 @@ class _SunConfig(TypedDict):
     factor: float
 
 
-# TODO: in 2026: remove hass from async_extract_entity_ids
-
 debounce: dict[str, float] = {}
 
 
@@ -710,7 +708,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 continue
 
             action_type = layer["action"][0]["action"]
-            if action_type == "scene.turn_on":
+            # is this really correct?
+            if action_type == "scene.turn_on" and layer["action"][0].get("target") is not None:
                 # only touch the entities relevant to the scene in this layer
                 if not local_lights:
                     entities = set()
@@ -939,7 +938,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry_services["layer_disable_all"] = handle_layer_disable_all
 
     async def handle_enable_manual_override(call: ServiceCall):
-        entities = await async_extract_entity_ids(hass, call)
+        entities = await async_extract_entity_ids(call)
         for entity in entities:
             idx = lights_id_to_idx.get(entity)
             if idx is not None:
@@ -948,7 +947,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry_services["manual_override_enable"] = handle_enable_manual_override
 
     async def handle_disable_manual_override(call: ServiceCall):
-        entities = await async_extract_entity_ids(hass, call)
+        entities = await async_extract_entity_ids(call)
         indices = []
         for entity in entities:
             idx = lights_id_to_idx.get(entity)
@@ -1032,7 +1031,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         dimming_started[idx] = False
 
     async def handle_dimming_down(call: ServiceCall):
-        entities = await async_extract_entity_ids(hass, call)
+        entities = await async_extract_entity_ids(call)
         for entity in entities:
             idx = lights_id_to_idx.get(entity)
             if idx is None:
@@ -1043,7 +1042,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry_services["dimming_down"] = handle_dimming_down
 
     async def handle_dimming_up(call: ServiceCall):
-        entities = await async_extract_entity_ids(hass, call)
+        entities = await async_extract_entity_ids(call)
         for entity in entities:
             idx = lights_id_to_idx.get(entity)
             if idx is None:
@@ -1058,7 +1057,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry_services["dimming_up"] = handle_dimming_up
 
     async def handle_dimming_toggle(call: ServiceCall):
-        entities = await async_extract_entity_ids(hass, call)
+        entities = await async_extract_entity_ids(call)
         for entity in entities:
             await toggle_light(entity)
 
