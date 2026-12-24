@@ -603,6 +603,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         return -1
 
+    def get_scene_states(scene_id: str) -> dict[str, State] | None:
+        """Read a scene's stored target states without activating it.
+
+        Returns None if the scene data isn't available (e.g. scenes provided by
+        other integrations), in which case callers should activate the scene.
+        """
+        component = hass.data.get("scene")
+        if component is None:
+            return None
+        scene = component.get_entity(scene_id)
+        scene_config = getattr(scene, "scene_config", None)
+        if scene_config is None:
+            return None
+        return scene_config.states
+
     async def update_lights(indices: list[int]):
         results = await asyncio.gather(
             *[entry.async_create_task(hass, update_light(idx)) for idx in indices],
@@ -720,14 +735,68 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 action_type = layer["action"][0]["action"]
                 # is this really correct?
                 if action_type == "scene.turn_on" and layer["action"][0].get("target") is not None:
-                    # only touch the entities relevant to the scene in this layer
+                    scene_entities = layer["action"][0]["target"]["entity_id"]
+                    if not isinstance(scene_entities, list):
+                        scene_entities = [scene_entities]
+                    scenes.extend(scene_entities)
+
+                    # Prefer reading the scene's stored target states, so we don't
+                    # have to activate it (and wait for lights to settle) on resolve.
+                    scene_states_list = [
+                        (scene, get_scene_states(scene)) for scene in scene_entities
+                    ]
+                    if scene_states_list and all(
+                        states is not None for _, states in scene_states_list
+                    ):
+                        if local_lights:
+                            entities = list(set(local_lights).intersection(ll))
+                            entities = [
+                                entity
+                                for entity in entities
+                                if any(
+                                    entity in states for _, states in scene_states_list
+                                )
+                            ]
+                        else:
+                            entities = list(
+                                {
+                                    entity
+                                    for _, states in scene_states_list
+                                    for entity in states
+                                }.intersection(ll)
+                            )
+
+                        if len(entities) == 0:
+                            continue
+
+                        for scene, _ in scene_states_list:
+                            for entity in entities:
+
+                                async def cb_scene(
+                                    check_override=True,
+                                    entity=entity,
+                                    scene=scene,
+                                ):
+                                    states = get_scene_states(scene)
+                                    if states is None or entity not in states:
+                                        return
+                                    state = states[entity]
+                                    await set_entity_state(
+                                        entity,
+                                        state.state,
+                                        extract_attributes(state.attributes),
+                                        check_override=check_override,
+                                    )
+
+                                callbacks[entity] = cb_scene
+                        device_callbacks.append(callbacks)
+                        continue
+
+                    # Fallback: activate the scene, then snapshot the resulting states.
+                    # Only touch the entities relevant to the scene in this layer
                     if not local_lights:
                         entities = set()
-                        scene_entities = layer["action"][0]["target"]["entity_id"]
-                        if not isinstance(scene_entities, list):
-                            scene_entities = [scene_entities]
                         for scene in scene_entities:
-                            scenes.append(scene)
                             s = hass.states.get(scene)
                             if s is None:
                                 _LOGGER.warning("scene %s not found!", scene)
